@@ -156,34 +156,56 @@ if [ "$SKIP_SYSTEM" != "1" ]; then
   BOT_BIN="$(command -v opencode-telegram)" || die "opencode-telegram binary not found after npm install"
   say "OpenCode $("$OPENCODE_BIN" --version)"
 
-  # UX patch: upstream bot blocks every command while an inline menu (e.g.
-  # /projects) is open, replying "This command is not available while inline
-  # menu is active" until the user taps Cancel. Make a known command simply
-  # close the menu and run instead. Question/permission prompts are untouched.
+  # UX patch: upstream bot blocks messages/commands while an inline menu
+  # (e.g. /projects) is open, replying "Choose an option using the inline
+  # buttons or tap Cancel." Make any new input simply close the menu and be
+  # processed normally. Question/permission prompts are untouched.
   BOT_GUARD="$(npm root -g)/@grinev/opencode-telegram-bot/dist/bot/middleware/interaction-guard-decision.js"
-  if [ -f "$BOT_GUARD" ] && ! grep -q "teleadmin-patch" "$BOT_GUARD"; then
+  if [ -f "$BOT_GUARD" ]; then
     if python3 - "$BOT_GUARD" <<'PYEOF'
 import pathlib, sys
-p = pathlib.Path(sys.argv[1])
+
+p = pathlib.Path(sys.argv[1])  # interaction-guard-decision.js
 t = p.read_text()
-anchor = '''    if (inputType === "command") {
-        if (command === "/start" || command === "/abort") {'''
-patch = '''    if (inputType === "command" && state.kind === "inline" && command &&
+if "teleadmin-patch-v2" in t:
+    print("already patched v2")
+    raise SystemExit(0)
+
+v2 = '''    if (state.kind === "inline" && inputType !== "callback") {
+        // teleadmin-patch-v2: any message/command/photo closes an open inline
+        // menu and is processed normally, instead of being blocked with
+        // "Choose an option using the inline buttons or tap Cancel."
+        // Question/permission prompts (other kinds) are untouched.
+        interactionManager.clear("superseded-by-input");
+        return createAllowDecision(inputType, null, command);
+    }
+'''
+
+v1 = '''    if (inputType === "command" && state.kind === "inline" && command &&
         (isKnownCommand(command.slice(1)) || localCommandRegistry?.has(command))) {
         // teleadmin-patch: a command closes an open inline menu instead of
         // being blocked with "not available while inline menu is active".
         interactionManager.clear("superseded-by-command");
         return createAllowDecision(inputType, null, command);
     }
-''' + anchor
+'''
+if v1 in t:
+    p.write_text(t.replace(v1, v2, 1))
+    print("upgraded guard patch v1 -> v2")
+    raise SystemExit(0)
+
+anchor = '''    if (inputType === "command") {
+        if (command === "/start" || command === "/abort") {'''
 if anchor not in t:
-    sys.exit(1)
-p.write_text(t.replace(anchor, patch, 1))
+    print("anchor missing in interaction-guard-decision.js", file=sys.stderr)
+    raise SystemExit(1)
+p.write_text(t.replace(anchor, v2 + anchor, 1))
+print("guard patch v2 applied")
 PYEOF
     then
-      say "Patched bot: commands now close an open inline menu instead of being blocked"
+      say "Patched bot: new messages now auto-skip an open inline menu"
     else
-      warn "Could not apply inline-menu patch (bot layout changed); commands will need Cancel first."
+      warn "Could not apply inline-menu patch (bot layout changed); menus will need Cancel first."
     fi
   fi
   # UX patch: add a "➕ New project" button to the /projects menu. Upstream
