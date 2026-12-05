@@ -155,6 +155,37 @@ if [ "$SKIP_SYSTEM" != "1" ]; then
   OPENCODE_BIN="$(command -v opencode)" || die "opencode binary not found after npm install"
   BOT_BIN="$(command -v opencode-telegram)" || die "opencode-telegram binary not found after npm install"
   say "OpenCode $("$OPENCODE_BIN" --version)"
+
+  # UX patch: upstream bot blocks every command while an inline menu (e.g.
+  # /projects) is open, replying "This command is not available while inline
+  # menu is active" until the user taps Cancel. Make a known command simply
+  # close the menu and run instead. Question/permission prompts are untouched.
+  BOT_GUARD="$(npm root -g)/@grinev/opencode-telegram-bot/dist/bot/middleware/interaction-guard-decision.js"
+  if [ -f "$BOT_GUARD" ] && ! grep -q "teleadmin-patch" "$BOT_GUARD"; then
+    if python3 - "$BOT_GUARD" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+t = p.read_text()
+anchor = '''    if (inputType === "command") {
+        if (command === "/start" || command === "/abort") {'''
+patch = '''    if (inputType === "command" && state.kind === "inline" && command &&
+        (isKnownCommand(command.slice(1)) || localCommandRegistry?.has(command))) {
+        // teleadmin-patch: a command closes an open inline menu instead of
+        // being blocked with "not available while inline menu is active".
+        interactionManager.clear("superseded-by-command");
+        return createAllowDecision(inputType, null, command);
+    }
+''' + anchor
+if anchor not in t:
+    sys.exit(1)
+p.write_text(t.replace(anchor, patch, 1))
+PYEOF
+    then
+      say "Patched bot: commands now close an open inline menu instead of being blocked"
+    else
+      warn "Could not apply inline-menu patch (bot layout changed); commands will need Cancel first."
+    fi
+  fi
 fi
 
 # ---------------------------------------------------------------- validate bot token
