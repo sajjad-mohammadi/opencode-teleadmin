@@ -25,7 +25,9 @@ projects and adds the server/admin/free-model layer they don't ship:
 
 ## Install (one command)
 
-Requirements: a Debian/Ubuntu server (VPS is fine, 1 GB RAM recommended),
+Requirements: a Debian/Ubuntu server (VPS is fine; 2 GB RAM recommended,
+1 GB works — the installer automatically adds a 2 GB swapfile on low-RAM
+servers, because without swap OpenCode gets OOM-killed mid-reply),
 root/sudo, outbound internet. No domain, no public IP, no open ports —
 the bot uses Telegram long-polling.
 
@@ -132,6 +134,9 @@ sudo bash uninstall.sh --purge            # also delete token/env + packages
 
 Troubleshooting:
 
+- **Bot seems frozen / replies stop halfway** — on 1 GB servers this is
+  usually the OOM killer: check `journalctl -u opencode | grep -i oom`.
+  Re-running the installer adds a 2 GB swapfile if the server has none.
 - **Bot doesn't reply** — check `TELEGRAM_ALLOWED_USER_ID` is *your* ID and
   you pressed Start; check `journalctl -u opencode-teleadmin -n 50`.
 - **Model hangs / very slow** — free models get rate-limited; switch model

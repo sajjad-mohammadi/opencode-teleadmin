@@ -107,6 +107,31 @@ BOT_BIN="/usr/local/bin/opencode-telegram"
 if [ "$SKIP_SYSTEM" != "1" ]; then
   command -v apt-get >/dev/null || die "This installer supports Debian/Ubuntu (apt-get not found)."
   export DEBIAN_FRONTEND=noninteractive
+
+  # Low-RAM servers (e.g. 1 GB VPS with no swap) OOM-kill OpenCode mid-reply,
+  # which looks like the bot froze. Add a 2 GB swapfile when RAM < 2 GB.
+  total_ram_kb="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
+  swap_kb="$(awk '/^SwapTotal:/{print $2}' /proc/meminfo)"
+  if [ "${total_ram_kb:-0}" -lt 2097152 ] && [ "${swap_kb:-0}" -lt 1048576 ]; then
+    free_disk_kb="$(df -Pk / | awk 'NR==2{print $4}')"
+    if [ "${free_disk_kb:-0}" -gt 3145728 ]; then
+      say "Low RAM detected ($((total_ram_kb / 1024)) MB, no swap): adding 2 GB swapfile"
+      if [ ! -f /swapfile ]; then
+        fallocate -l 2G /swapfile 2>/dev/null \
+          || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+        chmod 600 /swapfile
+        mkswap /swapfile >/dev/null
+      fi
+      swapon /swapfile 2>/dev/null || true
+      grep -q '^/swapfile ' /etc/fstab 2>/dev/null \
+        || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+      sysctl -qw vm.swappiness=10 2>/dev/null || true
+      echo 'vm.swappiness=10' > /etc/sysctl.d/99-opencode-teleadmin.conf 2>/dev/null || true
+    else
+      warn "Low RAM and less than 3 GB free disk: cannot add swap. OpenCode may be OOM-killed; use a bigger server or free disk space."
+    fi
+  fi
+
   say "Installing base packages"
   apt-get update -qq
   apt-get install -y -qq curl ca-certificates git python3 ripgrep unzip openssl >/dev/null
