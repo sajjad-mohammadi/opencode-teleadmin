@@ -186,6 +186,140 @@ PYEOF
       warn "Could not apply inline-menu patch (bot layout changed); commands will need Cancel first."
     fi
   fi
+  # UX patch: add a "➕ New project" button to the /projects menu. Upstream
+  # only lists known projects; this creates /root/<name> (git-init included),
+  # registers it and selects it, all from Telegram.
+  BOT_PKG="$(npm root -g)/@grinev/opencode-telegram-bot"
+  if [ -d "$BOT_PKG/dist" ]; then
+    if python3 - "$BOT_PKG" <<'PYEOF'
+import pathlib, sys
+
+root = pathlib.Path(sys.argv[1])  # .../@grinev/opencode-telegram-bot
+menu = root / "dist/bot/menus/project-selection-menu.js"
+handler = root / "dist/bot/callbacks/project-callback-handler.js"
+if "teleadmin-new-project" in menu.read_text():
+    print("already patched")
+    raise SystemExit(0)
+
+def rep(p, old, new):
+    t = p.read_text()
+    if old not in t:
+        print(f"anchor missing in {p.name}: {old[:70]!r}", file=sys.stderr)
+        raise SystemExit(1)
+    p.write_text(t.replace(old, new, 1))
+
+# --- menu: button ---
+rep(menu,
+    'export const PROJECT_SEARCH_CALLBACK = "projects:search";',
+    'export const PROJECT_SEARCH_CALLBACK = "projects:search";\n'
+    'export const PROJECT_NEW_CALLBACK = "projects:new"; // teleadmin-new-project')
+rep(menu,
+    'keyboard.text(t("projects.search.button"), PROJECT_SEARCH_CALLBACK).row();',
+    'keyboard.text(t("projects.search.button"), PROJECT_SEARCH_CALLBACK)'
+    '.text("➕ New project", PROJECT_NEW_CALLBACK).row();')
+
+# --- handler: imports ---
+rep(handler,
+    'import { getListedProjects, getProjects } from "../../app/services/project-service.js";',
+    'import { getListedProjects, getProjects } from "../../app/services/project-service.js";\n'
+    'import { mkdir } from "node:fs/promises";\n'
+    'import path from "node:path";\n'
+    'import { execFile } from "node:child_process";\n'
+    'import { upsertSessionDirectory } from "../../app/services/session-cache-service.js";\n'
+    'import { getBrowserRoots } from "../../app/services/file-browser-service.js";')
+rep(handler, "PROJECT_SEARCH_CANCEL, }", "PROJECT_SEARCH_CANCEL, PROJECT_NEW_CALLBACK, }")
+
+# --- handler: recognise the new-project flow in the shared state helper ---
+rep(handler,
+    'state?.kind === "custom" && state.metadata.flow === "project-search"',
+    'state?.kind === "custom" && (state.metadata.flow === "project-search" || state.metadata.flow === "project-new")')
+
+# --- handler: start + create logic, inserted after startSearch ---
+rep(handler,
+    '''function isSameSearch(deps, state) {''',
+    '''function newProjectBase() {
+    const roots = getBrowserRoots();
+    return roots.find((r) => r !== "/") || "/root";
+}
+function startNewProject(deps) {
+    deps.interactionManager.start({
+        kind: "custom",
+        expectedInput: "text",
+        allowedCommands: ["/abort"],
+        metadata: { flow: "project-new", stage: "input", token: Symbol("project-new") },
+    });
+}
+async function handleNewProjectName(ctx, deps, state, query) {
+    const name = query.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) || name.includes("..")) {
+        await ctx.reply("⚠️ Invalid name. Use letters, numbers, - and _ only (no spaces or slashes). Try again, or send /abort to cancel.");
+        return true;
+    }
+    const dir = path.join(newProjectBase(), name);
+    try {
+        await mkdir(dir, { recursive: true });
+        await new Promise((resolve) => execFile("git", ["init", "-q", dir], () => resolve()));
+        await upsertSessionDirectory(dir, Date.now());
+        const projects = await getProjects();
+        const proj = projects.find((p) => p.worktree === dir) || { id: "global", worktree: dir, name: dir };
+        const keyboard = await switchToProject(ctx, { ...proj, name: dir }, "project_created", {
+            ...deps,
+            presentation: createProjectSwitchPresentation(deps),
+        });
+        await ctx.reply(`✅ Project created and selected: ${dir}\\nSend /new to start a session, or just send a task.`, {
+            reply_markup: keyboard,
+        });
+    }
+    catch (error) {
+        logger.error("[Projects] Error creating project:", error);
+        deps.interactionManager.clear("project_new_error");
+        await ctx.reply("⚠️ Could not create the project. Check the server logs.");
+    }
+    return true;
+}
+function isSameSearch(deps, state) {''')
+
+# --- handler: route the typed name ---
+rep(handler,
+    '''    const query = ctx.message.text;
+    if (!query.trim())
+        return true;''',
+    '''    const query = ctx.message.text;
+    if (!query.trim())
+        return true;
+    if (state.flow === "project-new") {
+        return handleNewProjectName(ctx, deps, state, query);
+    }''')
+
+# --- handler: accept the button callback ---
+rep(handler,
+    'if (!data || (data !== PROJECT_SEARCH_CALLBACK && !data.startsWith("projects:search:")))',
+    'if (!data || (data !== PROJECT_SEARCH_CALLBACK && data !== PROJECT_NEW_CALLBACK && !data.startsWith("projects:search:")))')
+rep(handler,
+    '''    if (data === PROJECT_SEARCH_CALLBACK) {''',
+    '''    if (data === PROJECT_NEW_CALLBACK) {
+        if (!(await ensureActiveInlineMenu(ctx, "project", deps)))
+            return true;
+        const initial = deps.interactionManager.getSnapshot();
+        await ctx.answerCallbackQuery().catch(() => { });
+        await ctx.deleteMessage().catch(() => { });
+        const current = deps.interactionManager.getSnapshot();
+        if (current?.kind !== "inline" || current.metadata.messageId !== initial?.metadata.messageId)
+            return true;
+        startNewProject(deps);
+        await ctx.reply(`➕ Send a name for the new project (letters, numbers, - and _).\\nIt will be created as ${newProjectBase()}/<name> and selected.\\nSend /abort to cancel.`);
+        return true;
+    }
+    if (data === PROJECT_SEARCH_CALLBACK) {''')
+
+print("new-project patch applied")
+PYEOF
+    then
+      say "Patched bot: /projects menu now has a New project button"
+    else
+      warn "Could not apply New project button patch (bot layout changed)."
+    fi
+  fi
 fi
 
 # ---------------------------------------------------------------- validate bot token
